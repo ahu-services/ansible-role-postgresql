@@ -1,6 +1,7 @@
 - name: Install PostgreSQL Repositories
   ansible.builtin.dnf:
     name: "{{ postgresql_pgdg_repo_url }}"
+    state: "{{ 'latest' if postgresql__upgrade_from | default('') | length > 0 else postgresql_pgdg_repo_state }}"
     disable_gpg_check: true
   become: true
 

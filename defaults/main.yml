@@ -1,19 +1,25 @@
 ---
-# PostgreSQL Version and dependent paths
-postgresql_version: "17.6"
-postgresql_version_major: "{{ postgresql_version | split('.') | first }}"
-postgresql_package_version: "{{ postgresql_version }}"
-postgresql_package_release: "1PGDG.rhel{{ postgresql_distribution_major_version | default('9') }}"
+# PostgreSQL version: a major ("17") installs the newest packages of that major
+# and leaves minor updates to the patch process; major.minor ("17.12") pins the
+# packages exactly. A pin below the installed minor fails instead of trying a
+# downgrade (postgresql_allow_downgrade).
+postgresql_version: "17"
+postgresql_version_major: "{{ postgresql_version | string | split('.') | first }}"
+postgresql_package_version: "{{ postgresql_version if '.' in (postgresql_version | string) else '' }}"
+# PGDG builds carry the OS minor in the release (1PGDG.rhel9.9), so the default
+# leaves the release out and dnf matches name-version.
+postgresql_package_release: ""
 postgresql_package_version_suffix: >-
   {{
-    postgresql_package_version
+    (postgresql_package_version | length > 0)
     | ternary(
         '-' ~ postgresql_package_version ~ (
-          postgresql_package_release | ternary('-' ~ postgresql_package_release, '')
+          (postgresql_package_release | length > 0) | ternary('-' ~ postgresql_package_release, '')
         ),
         ''
       )
   }}
+postgresql_allow_downgrade: false
 postgresql_data_dir: "/var/lib/pgsql/{{ postgresql_version_major }}/data"
 postgresql_bin_path: "/usr/pgsql-{{ postgresql_version_major }}/bin"
 postgresql_config_path: "/var/lib/pgsql/{{ postgresql_version_major }}/data"
@@ -52,6 +58,9 @@ postgresql_pgdg_repo_arch: >-
     (postgresql_architecture in ['aarch64', 'arm64'])
     | ternary('aarch64', 'x86_64')
   }}
+# "latest" also refreshes an old repo package that does not know a new major;
+# a pending major upgrade always uses latest.
+postgresql_pgdg_repo_state: present
 postgresql_pgdg_repo_url: >-
   {{
     'https://download.postgresql.org/pub/repos/yum/reporpms/EL-'
@@ -60,6 +69,50 @@ postgresql_pgdg_repo_url: >-
     ~ postgresql_pgdg_repo_arch
     ~ '/pgdg-redhat-repo-latest.noarch.rpm'
   }}
+
+# Major upgrade with pg_upgrade. When postgresql_version names a newer major
+# than the cluster found below postgresql_upgrade_search_root and the new
+# cluster does not exist yet, the role stops (default) or, with
+# postgresql_upgrade_allow, migrates: initdb with the old cluster's encoding,
+# locale and checksum setting, pg_upgrade --check, stop old, pg_upgrade, copy
+# pg_hba/pg_ident, carry over the old cluster's settings (ALTER SYSTEM, only
+# names the new major knows), start new, disable old, vacuumdb analyze,
+# update_extensions.sql. The old cluster and its packages stay on disk.
+postgresql_upgrade_allow: false
+# --link: hard links instead of copies (fast, no extra space); once the new
+# cluster has started, the old one cannot be used any more.
+postgresql_upgrade_link: false
+postgresql_upgrade_jobs: "{{ ansible_facts.processor_vcpus | default(1) }}"
+postgresql_upgrade_carry_settings: true
+# settings never carried over (managed by initdb, the role or the paths)
+postgresql_upgrade_carry_exclude:
+  - data_directory
+  - hba_file
+  - ident_file
+  - config_file
+  - external_pid_file
+  - listen_addresses
+  - lc_messages
+  - lc_monetary
+  - lc_numeric
+  - lc_time
+  - default_text_search_config
+  - dynamic_shared_memory_type
+  - log_timezone
+  - TimeZone
+  - DateStyle
+# pg_dumpall of the old cluster into this directory before the upgrade (empty: none)
+postgresql_upgrade_dump_dir: ""
+postgresql_upgrade_analyze: true
+# seconds pg_upgrade, the dump and vacuumdb may take each
+postgresql_upgrade_timeout: 86400
+# initdb options of the new cluster; empty: derived from the old cluster
+postgresql_upgrade_initdb_options: ""
+postgresql_upgrade_search_root: /var/lib/pgsql
+postgresql_upgrade_old_data_dir: "{{ postgresql_upgrade_search_root }}/{{ postgresql__upgrade_from }}/data"
+postgresql_upgrade_old_bin_path: "/usr/pgsql-{{ postgresql__upgrade_from }}/bin"
+postgresql_upgrade_old_daemon: "postgresql-{{ postgresql__upgrade_from }}"
+postgresql_upgrade_work_dir: "{{ postgresql_upgrade_search_root }}/upgrade-{{ postgresql__upgrade_from }}-to-{{ postgresql_version_major }}"
 
 # `md5` or `scram-sha-256` (https://www.postgresql.org/docs/10/auth-methods.html)
 postgresql_auth_method: "{{ ansible_fips | ternary('scram-sha-256', 'md5') }}"

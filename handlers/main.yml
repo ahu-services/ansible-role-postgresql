@@ -1,7 +1,13 @@
 ---
-# handlers file for oracle-to-pgsql
+# handlers file for postgresql
 - name: Restart postgresql
   ansible.builtin.systemd:
     name: "{{ postgresql_daemon }}"
     state: restarted
+  become: true
+
+- name: Reload postgresql
+  ansible.builtin.systemd:
+    name: "{{ postgresql_daemon }}"
+    state: reloaded
   become: true

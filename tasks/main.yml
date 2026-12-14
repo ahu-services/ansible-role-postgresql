@@ -1,30 +1,44 @@
 ---
 # tasks file for postgresql
+- name: Detect installed clusters and versions
+  ansible.builtin.include_tasks: detect.yml
+
 - name: Setup Packages for RedHat based Linux
   ansible.builtin.include_tasks: setup-RedHat.yml
   when: ansible_os_family == 'RedHat'
 
-- name: Initialize Database
-  ansible.builtin.include_tasks: initialize.yml
+- name: Major upgrade
+  ansible.builtin.include_tasks: upgrade.yml
+  when:
+    - postgresql__upgrade_from | length > 0
+    - not ansible_check_mode
 
-- name: Configure Database
-  ansible.builtin.include_tasks: configure.yml
+# In check mode a pending major upgrade ends here: the new major's packages,
+# data directory and service do not exist yet, the plan is reported above.
+- name: Configure the cluster
+  when: not (ansible_check_mode and postgresql__upgrade_from | length > 0)
+  block:
+    - name: Initialize Database
+      ansible.builtin.include_tasks: initialize.yml
 
-- name: Start and enable PostgreSQL-Server
-  ansible.builtin.systemd:
-    name: "{{ postgresql_daemon }}"
-    daemon_reload: true
-    state: started
-    enabled: true
-  become: true
+    - name: Configure Database
+      ansible.builtin.include_tasks: configure.yml
 
-- name: Ensure PostgreSQL extensions are configured
-  ansible.builtin.import_tasks: extensions.yml
+    - name: Start and enable PostgreSQL-Server
+      ansible.builtin.systemd:
+        name: "{{ postgresql_daemon }}"
+        daemon_reload: true
+        state: started
+        enabled: true
+      become: true
 
-# Configure PostgreSQL.
-- name: Add Database Users
-  ansible.builtin.import_tasks: users.yml
-- name: Add Databases
-  ansible.builtin.import_tasks: databases.yml
-- name: Verify User Properties
-  ansible.builtin.import_tasks: users_props.yml
+    - name: Ensure PostgreSQL extensions are configured
+      ansible.builtin.include_tasks: extensions.yml
+
+    # Configure PostgreSQL.
+    - name: Add Database Users
+      ansible.builtin.include_tasks: users.yml
+    - name: Add Databases
+      ansible.builtin.include_tasks: databases.yml
+    - name: Verify User Properties
+      ansible.builtin.include_tasks: users_props.yml

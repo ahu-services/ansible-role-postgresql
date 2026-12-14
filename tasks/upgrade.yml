@@ -1,0 +1,373 @@
+---
+# Major upgrade postgresql__upgrade_from -> postgresql_version_major with
+# pg_upgrade. Runs after the new major's packages are installed and before
+# initialize.yml; skipped in check mode (detect.yml reports the plan).
+#
+# Rollback: everything up to the start of the new cluster is undone by the
+# rescue block (new data directory removed, pg_control.old renamed back in
+# link mode, old service started again). After the new cluster has started,
+# there is no automatic way back: in link mode the old cluster is unusable
+# from then on, in copy mode it stays intact below its old path.
+
+- name: Upgrade | Old cluster binaries present
+  ansible.builtin.stat:
+    path: "{{ postgresql_upgrade_old_bin_path }}/pg_ctl"
+  register: postgresql__old_bin
+  become: true
+
+- name: Upgrade | Old cluster binaries are required
+  ansible.builtin.assert:
+    that: postgresql__old_bin.stat.exists
+    fail_msg: >-
+      {{ postgresql_upgrade_old_bin_path }}/pg_ctl not found: pg_upgrade needs the
+      binaries of PostgreSQL {{ postgresql__upgrade_from }}
+      (postgresql{{ postgresql__upgrade_from }}-server) next to the new ones.
+    quiet: true
+
+- name: Upgrade | Old cluster is running (needed to read its settings)
+  ansible.builtin.systemd:
+    name: "{{ postgresql_upgrade_old_daemon }}"
+    state: started
+  become: true
+
+- name: Upgrade | Encoding, locale and checksums of the old cluster
+  ansible.builtin.command:
+    argv:
+      - "{{ postgresql_upgrade_old_bin_path }}/psql"
+      - -AtX
+      - -F
+      - "|"
+      - -c
+      - >-
+        SELECT pg_encoding_to_char(encoding), datcollate, datctype,
+        current_setting('data_checksums'),
+        current_setting('port'),
+        {{ "datlocprovider" if (postgresql__upgrade_from | int) >= 15 else "'c'" }}
+        FROM pg_database WHERE datname = 'template1'
+  become: true
+  become_user: "{{ postgresql_user }}"
+  register: postgresql__old_props
+  changed_when: false
+  vars:
+    ansible_ssh_pipelining: true
+
+- name: Upgrade | Facts of the old cluster
+  ansible.builtin.set_fact:
+    postgresql__old_encoding: "{{ postgresql__old_props.stdout.split('|')[0] }}"
+    postgresql__old_collate: "{{ postgresql__old_props.stdout.split('|')[1] }}"
+    postgresql__old_ctype: "{{ postgresql__old_props.stdout.split('|')[2] }}"
+    postgresql__old_checksums: "{{ postgresql__old_props.stdout.split('|')[3] == 'on' }}"
+    postgresql__old_port: "{{ postgresql__old_props.stdout.split('|')[4] }}"
+    postgresql__old_locale_provider: "{{ postgresql__old_props.stdout.split('|')[5] }}"
+    postgresql__pg_upgrade_argv: >-
+      {{ [postgresql_bin_path ~ '/pg_upgrade',
+          '--old-bindir', postgresql_upgrade_old_bin_path,
+          '--new-bindir', postgresql_bin_path,
+          '--old-datadir', postgresql_upgrade_old_data_dir,
+          '--new-datadir', postgresql_data_dir,
+          '--jobs', postgresql_upgrade_jobs | string]
+         + (['--link'] if postgresql_upgrade_link | bool else []) }}
+
+- name: Upgrade | ICU clusters need explicit initdb options
+  ansible.builtin.assert:
+    that: >-
+      postgresql__old_locale_provider == 'c'
+      or postgresql_upgrade_initdb_options | length > 0
+    fail_msg: >-
+      The old cluster uses locale provider {{ postgresql__old_locale_provider }}
+      (not libc). Set postgresql_upgrade_initdb_options with the matching
+      --locale-provider/--icu-locale options.
+    quiet: true
+
+- name: Upgrade | Settings of the old cluster from its configuration files
+  ansible.builtin.command:
+    argv:
+      - "{{ postgresql_upgrade_old_bin_path }}/psql"
+      - -AtX
+      - -F
+      - "|"
+      - -c
+      - >-
+        SELECT name, current_setting(name) FROM pg_settings
+        WHERE source = 'configuration file' ORDER BY name
+  become: true
+  become_user: "{{ postgresql_user }}"
+  register: postgresql__old_settings
+  changed_when: false
+  when: postgresql_upgrade_carry_settings | bool
+  vars:
+    ansible_ssh_pipelining: true
+
+- name: Upgrade | Space for a copy
+  when: not postgresql_upgrade_link | bool
+  block:
+    - name: Upgrade | Size of the old cluster and free space for the new one
+      ansible.builtin.shell: |
+        set -o pipefail
+        du -sB1 {{ postgresql_upgrade_old_data_dir | quote }} | cut -f1
+        df -B1 --output=avail {{ postgresql_upgrade_search_root | quote }} | tail -1
+      args:
+        executable: /bin/bash
+      become: true
+      register: postgresql__space
+      changed_when: false
+
+    - name: Upgrade | Enough space (old cluster size + 10 %)
+      ansible.builtin.assert:
+        that: (postgresql__space.stdout_lines[1] | int) > (postgresql__space.stdout_lines[0] | int) * 1.1
+        fail_msg: >-
+          Copy mode needs {{ ((postgresql__space.stdout_lines[0] | int) * 1.1 / 1024**3) | round(1) }} GiB,
+          {{ ((postgresql__space.stdout_lines[1] | int) / 1024**3) | round(1) }} GiB are free below
+          {{ postgresql_upgrade_search_root }}. Free space or set postgresql_upgrade_link: true.
+        quiet: true
+
+- name: Upgrade | pg_dumpall of the old cluster
+  when: postgresql_upgrade_dump_dir | length > 0
+  block:
+    - name: Upgrade | Dump directory
+      ansible.builtin.file:
+        path: "{{ postgresql_upgrade_dump_dir }}"
+        state: directory
+        owner: "{{ postgresql_user }}"
+        group: "{{ postgresql_group }}"
+        mode: "0700"
+      become: true
+
+    - name: Upgrade | pg_dumpall
+      ansible.builtin.shell: >-
+        set -o pipefail;
+        {{ postgresql_upgrade_old_bin_path }}/pg_dumpall
+        | gzip > {{ (postgresql_upgrade_dump_dir ~ '/pg_dumpall-' ~ postgresql__upgrade_from ~ '-'
+                     ~ ansible_facts.date_time.iso8601_basic_short ~ '.sql.gz') | quote }}
+      args:
+        executable: /bin/bash
+        chdir: "{{ postgresql_upgrade_dump_dir }}"
+      become: true
+      become_user: "{{ postgresql_user }}"
+      async: "{{ postgresql_upgrade_timeout }}"
+      poll: 30
+      changed_when: true
+      vars:
+        ansible_ssh_pipelining: true
+
+- name: Upgrade | pg_upgrade
+  block:
+    - name: Upgrade | Work directory for pg_upgrade
+      ansible.builtin.file:
+        path: "{{ postgresql_upgrade_work_dir }}"
+        state: directory
+        owner: "{{ postgresql_user }}"
+        group: "{{ postgresql_group }}"
+        mode: "0700"
+      become: true
+
+    - name: Upgrade | initdb of the new cluster with the old cluster's properties
+      ansible.builtin.command: "{{ postgresql_bin_path }}/postgresql-{{ postgresql_version_major }}-setup initdb"
+      environment:
+        PGSETUP_INITDB_OPTIONS: >-
+          {{ postgresql_upgrade_initdb_options if postgresql_upgrade_initdb_options | length > 0 else
+             '--encoding=' ~ postgresql__old_encoding
+             ~ ' --lc-collate=' ~ postgresql__old_collate
+             ~ ' --lc-ctype=' ~ postgresql__old_ctype
+             ~ (' --data-checksums' if postgresql__old_checksums | bool
+                else (' --no-data-checksums' if (postgresql_version_major | int) >= 18 else '')) }}
+      become: true
+      register: postgresql__upgrade_initdb
+      changed_when: true
+      vars:
+        ansible_ssh_pipelining: true
+
+    - name: Upgrade | pg_upgrade --check (old cluster still running)
+      ansible.builtin.command:
+        # live check against the running old cluster on its own port
+        argv: "{{ postgresql__pg_upgrade_argv + ['--check', '--old-port', postgresql__old_port | string] }}"
+        chdir: "{{ postgresql_upgrade_work_dir }}"
+      become: true
+      become_user: "{{ postgresql_user }}"
+      changed_when: false
+      vars:
+        ansible_ssh_pipelining: true
+
+    - name: Upgrade | Stop the old cluster
+      ansible.builtin.systemd:
+        name: "{{ postgresql_upgrade_old_daemon }}"
+        state: stopped
+      become: true
+
+    - name: Upgrade | pg_upgrade
+      ansible.builtin.command:
+        argv: "{{ postgresql__pg_upgrade_argv }}"
+        chdir: "{{ postgresql_upgrade_work_dir }}"
+      become: true
+      become_user: "{{ postgresql_user }}"
+      async: "{{ postgresql_upgrade_timeout }}"
+      poll: 30
+      register: postgresql__pg_upgrade
+      changed_when: true
+      vars:
+        ansible_ssh_pipelining: true
+
+    - name: Upgrade | Keep pg_hba.conf and pg_ident.conf of the old cluster
+      ansible.builtin.copy:
+        src: "{{ postgresql_upgrade_old_data_dir }}/{{ item }}"
+        dest: "{{ postgresql_data_dir }}/{{ item }}"
+        remote_src: true
+        owner: "{{ postgresql_user }}"
+        group: "{{ postgresql_group }}"
+        mode: "0600"
+      loop: [pg_hba.conf, pg_ident.conf]
+      become: true
+
+  rescue:
+    - name: Upgrade | Rollback - keep the pg_upgrade logs in the work directory
+      ansible.builtin.command:
+        argv: [cp, -a, "{{ postgresql_data_dir }}/pg_upgrade_output.d", "{{ postgresql_upgrade_work_dir }}/"]
+        removes: "{{ postgresql_data_dir }}/pg_upgrade_output.d"
+      become: true
+      become_user: "{{ postgresql_user }}"
+      failed_when: false
+
+    - name: Upgrade | Rollback - remove the new cluster's data directory
+      ansible.builtin.file:
+        path: "{{ postgresql_data_dir }}"
+        state: absent
+      become: true
+      when: postgresql__upgrade_initdb is defined and postgresql__upgrade_initdb is changed
+
+    - name: Upgrade | Rollback - data directory of the new cluster again (empty)
+      ansible.builtin.file:
+        path: "{{ postgresql_data_dir }}"
+        state: directory
+        owner: "{{ postgresql_user }}"
+        group: "{{ postgresql_group }}"
+        mode: "0700"
+      become: true
+
+    - name: Upgrade | Rollback - pg_control of the old cluster (link mode)
+      ansible.builtin.command:
+        argv: [mv, "{{ postgresql_upgrade_old_data_dir }}/global/pg_control.old", "{{ postgresql_upgrade_old_data_dir }}/global/pg_control"]
+        creates: "{{ postgresql_upgrade_old_data_dir }}/global/pg_control"
+        removes: "{{ postgresql_upgrade_old_data_dir }}/global/pg_control.old"
+      become: true
+
+    - name: Upgrade | Rollback - start the old cluster again
+      ansible.builtin.systemd:
+        name: "{{ postgresql_upgrade_old_daemon }}"
+        state: started
+      become: true
+
+    - name: Upgrade | Rollback done
+      ansible.builtin.fail:
+        msg: >-
+          The upgrade {{ postgresql__upgrade_from }} -> {{ postgresql_version_major }} failed
+          and was rolled back; PostgreSQL {{ postgresql__upgrade_from }} runs again.
+          Failed task: {{ ansible_failed_task.name }}. pg_upgrade logs:
+          {{ postgresql_upgrade_work_dir }}/pg_upgrade_output.d (PostgreSQL >= 15) or
+          {{ postgresql_upgrade_work_dir }}/*.log,
+          message: {{ ansible_failed_result.msg | default('') }}
+          {{ ansible_failed_result.stdout_lines | default([]) | select('search', '(?i)fail|fatal|error|incompatible|could not') | list }}
+
+- name: Upgrade | Start the new cluster
+  ansible.builtin.systemd:
+    name: "{{ postgresql_daemon }}"
+    state: started
+    enabled: true
+  become: true
+
+- name: Upgrade | Disable the old cluster
+  ansible.builtin.systemd:
+    name: "{{ postgresql_upgrade_old_daemon }}"
+    state: stopped
+    enabled: false
+  become: true
+
+- name: Upgrade | Settings the new major knows
+  when: postgresql_upgrade_carry_settings | bool
+  block:
+    - name: Upgrade | Setting names of the new cluster
+      ansible.builtin.command:
+        argv: ["{{ postgresql_bin_path }}/psql", -AtX, -c, "SELECT name FROM pg_settings"]
+      become: true
+      become_user: "{{ postgresql_user }}"
+      register: postgresql__new_setting_names
+      changed_when: false
+      vars:
+        ansible_ssh_pipelining: true
+
+    - name: Upgrade | Carry the old cluster's settings over (ALTER SYSTEM)
+      community.postgresql.postgresql_alter_system:
+        param: "{{ item.split('|', 1)[0] }}"
+        value: "{{ item.split('|', 1)[1] }}"
+      loop: "{{ postgresql__old_settings.stdout_lines | default([]) }}"
+      when:
+        - item.split('|', 1)[0] in postgresql__new_setting_names.stdout_lines
+        - item.split('|', 1)[0] not in postgresql_upgrade_carry_exclude
+      become: true
+      become_user: "{{ postgresql_user }}"
+      register: postgresql__carried
+      vars:
+        ansible_ssh_pipelining: true
+
+    - name: Upgrade | Settings the new major does not know (not carried over)
+      ansible.builtin.debug:
+        msg: >-
+          {{ postgresql__old_settings.stdout_lines | default([])
+             | map('split', '|') | map('first')
+             | reject('in', postgresql__new_setting_names.stdout_lines) | list }}
+
+    # now, not as a handler: vacuumdb below should run with the final settings
+    - name: Upgrade | Restart for the carried settings  # noqa: no-handler
+      ansible.builtin.systemd:
+        name: "{{ postgresql_daemon }}"
+        state: restarted
+      become: true
+      when: postgresql__carried is changed
+
+- name: Upgrade | Statistics of the new cluster (vacuumdb)
+  ansible.builtin.command:
+    argv: >-
+      {{ [postgresql_bin_path ~ '/vacuumdb', '--all', '--analyze-in-stages']
+         + (['--missing-stats-only'] if (postgresql_version_major | int) >= 18 else [])
+         + ['--jobs', postgresql_upgrade_jobs | string] }}
+  become: true
+  become_user: "{{ postgresql_user }}"
+  async: "{{ postgresql_upgrade_timeout }}"
+  poll: 30
+  changed_when: true
+  when: postgresql_upgrade_analyze | bool
+  vars:
+    ansible_ssh_pipelining: true
+
+- name: Upgrade | Extension updates from pg_upgrade
+  ansible.builtin.stat:
+    path: "{{ postgresql_upgrade_work_dir }}/update_extensions.sql"
+  register: postgresql__update_extensions
+  become: true
+
+- name: Upgrade | Run update_extensions.sql
+  ansible.builtin.command:
+    argv: ["{{ postgresql_bin_path }}/psql", -X, -v, ON_ERROR_STOP=1, -f, "{{ postgresql_upgrade_work_dir }}/update_extensions.sql", postgres]
+  become: true
+  become_user: "{{ postgresql_user }}"
+  changed_when: true
+  when: postgresql__update_extensions.stat.exists
+  vars:
+    ansible_ssh_pipelining: true
+
+- name: Upgrade | Marker in the new cluster
+  ansible.builtin.copy:
+    dest: "{{ postgresql_data_dir }}/ansible_upgraded_from"
+    content: "{{ postgresql__upgrade_from }} {{ ansible_facts.date_time.iso8601 }} {{ 'link' if postgresql_upgrade_link | bool else 'copy' }}\n"
+    owner: "{{ postgresql_user }}"
+    group: "{{ postgresql_group }}"
+    mode: "0600"
+  become: true
+
+- name: Upgrade | Done
+  ansible.builtin.debug:
+    msg: >-
+      PostgreSQL {{ postgresql__upgrade_from }} -> {{ postgresql_version_major }} done.
+      The old cluster stays at {{ postgresql_upgrade_old_data_dir }}
+      ({{ 'unusable after link mode' if postgresql_upgrade_link | bool else 'intact' }}),
+      its packages stay installed. Remove both after acceptance
+      ({{ postgresql_upgrade_work_dir }}/delete_old_cluster.sh, dnf remove postgresql{{ postgresql__upgrade_from }}*).

@@ -1,0 +1,88 @@
+---
+# What is installed before anything changes: clusters below
+# postgresql_upgrade_search_root (major from PG_VERSION) and the installed
+# server package of the wanted major. Read-only, also in check mode.
+- name: Detect | Existing clusters
+  ansible.builtin.shell: |
+    set -o pipefail
+    for f in {{ postgresql_upgrade_search_root | quote }}/*/data/PG_VERSION; do
+      [ -f "$f" ] && echo "$(cat "$f")"
+    done | sort -n -u
+  args:
+    executable: /bin/bash
+  become: true
+  register: postgresql__clusters
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+# read-only rpm query, no module offers it
+- name: Detect | Installed server package of the wanted major  # noqa: command-instead-of-module
+  ansible.builtin.command:
+    argv: [rpm, -q, --qf, "%{VERSION}", "postgresql{{ postgresql_version_major }}-server"]
+  register: postgresql__installed_rpm
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Detect | Facts
+  ansible.builtin.set_fact:
+    postgresql__cluster_majors: "{{ postgresql__clusters.stdout_lines | map('int') | list }}"
+    postgresql__installed_version: "{{ postgresql__installed_rpm.stdout if postgresql__installed_rpm.rc == 0 else '' }}"
+
+- name: Detect | Pending major upgrade
+  vars:
+    _older: "{{ postgresql__cluster_majors | select('lt', postgresql_version_major | int) | list }}"
+  ansible.builtin.set_fact:
+    # an older cluster exists and the wanted major has none yet
+    postgresql__upgrade_from: >-
+      {{ (_older | max | string)
+         if (_older | length > 0 and (postgresql_version_major | int) not in postgresql__cluster_majors)
+         else '' }}
+    postgresql__newer_clusters: "{{ postgresql__cluster_majors | select('gt', postgresql_version_major | int) | list }}"
+
+- name: Detect | No major downgrade
+  ansible.builtin.assert:
+    that: >-
+      postgresql__newer_clusters | length == 0
+      or (postgresql_version_major | int) in postgresql__cluster_majors
+    fail_msg: >-
+      postgresql_version {{ postgresql_version }} is older than the existing
+      cluster(s) {{ postgresql__newer_clusters | join(', ') }} below
+      {{ postgresql_upgrade_search_root }}. A major downgrade is not possible;
+      set postgresql_version to the cluster's major.
+    quiet: true
+
+- name: Detect | Minor pin not below the installed version
+  ansible.builtin.assert:
+    that: >-
+      postgresql_package_version | length == 0
+      or postgresql__installed_version | length == 0
+      or postgresql_allow_downgrade | bool
+      or postgresql__installed_version is version(postgresql_package_version, '<=')
+    fail_msg: >-
+      postgresql{{ postgresql_version_major }}-server {{ postgresql__installed_version }}
+      is installed, postgresql_version pins {{ postgresql_package_version }}: that would be a
+      downgrade. Pin {{ postgresql__installed_version }} (or newer), pin only the major
+      ("{{ postgresql_version_major }}") or set postgresql_allow_downgrade: true.
+    quiet: true
+
+- name: Detect | Major upgrade needs postgresql_upgrade_allow
+  ansible.builtin.assert:
+    that: postgresql__upgrade_from | length == 0 or postgresql_upgrade_allow | bool
+    fail_msg: >-
+      Cluster {{ postgresql__upgrade_from }} found at {{ postgresql_upgrade_old_data_dir }},
+      postgresql_version wants {{ postgresql_version_major }}. Without
+      postgresql_upgrade_allow the role would create an empty second cluster.
+      Set postgresql_upgrade_allow: true to migrate with pg_upgrade (see README),
+      or set postgresql_version to {{ postgresql__upgrade_from }}.
+    quiet: true
+
+- name: Detect | Planned major upgrade
+  ansible.builtin.debug:
+    msg: >-
+      {{ 'Check mode: would upgrade' if ansible_check_mode else 'Upgrading' }}
+      PostgreSQL {{ postgresql__upgrade_from }} -> {{ postgresql_version_major }}
+      ({{ 'link' if postgresql_upgrade_link | bool else 'copy' }} mode,
+      {{ postgresql_upgrade_old_data_dir }} -> {{ postgresql_data_dir }}).
+  when: postgresql__upgrade_from | length > 0

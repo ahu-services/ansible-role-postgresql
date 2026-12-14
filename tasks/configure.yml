@@ -7,7 +7,8 @@
     group: "{{ postgresql_group }}"
     mode: "0600"
   become: true
-  notify: Restart postgresql
+  # pg_hba.conf is re-read on reload, no restart needed
+  notify: Reload postgresql
   when: postgresql_hba_entries | length > 0
 - name: Configure listener to any interface
   become: true
