@@ -23,3 +23,4 @@
   ansible.builtin.dnf:
     name: "{{ postgresql_packages }}"
   become: true
+  register: postgresql__packages_install

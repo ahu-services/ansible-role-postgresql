@@ -30,8 +30,12 @@
       when: shared_preload_libraries_current_normalized != shared_preload_libraries_merged
       notify: Restart postgresql
 
+# Check mode: packages that would be installed (contrib) are not there yet, so
+# their extensions cannot be checked.
 - name: Ensure requested PostgreSQL extensions are present
-  when: postgresql_extensions | length > 0
+  when:
+    - postgresql_extensions | length > 0
+    - not (ansible_check_mode and postgresql__packages_install is changed)
   become: true
   become_user: "{{ postgresql_user }}"
   community.postgresql.postgresql_ext:
