@@ -1,4 +1,6 @@
 ---
+# From GitHub: an outage of galaxy.ansible.com must not fail the tests.
 collections:
-  - name: community.postgresql
-    version: ">=3.13.0"
+  - name: https://github.com/ansible-collections/community.postgresql.git
+    type: git
+    version: 3.14.3
