@@ -39,6 +39,11 @@ By default the role pins packages to the `postgresql_version` you set (e.g., `17
 To pin to a specific release as well, adjust `postgresql_package_release` (defaults to `1PGDG.rhel{{ postgresql_distribution_major_version }}`), which builds a suffix like `-17.6-1PGDG.rhel9` for the RPM names.
 
 
+Passwords in the output
+-----------------------
+
+The tasks for `postgresql_users` and `postgresql_databases` run with `no_log`, because Ansible prints every item of a loop with its password. To look into an error, set `postgresql_no_log: false` for one run and do not share the output.
+
 Dependencies
 ------------
 
