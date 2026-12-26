@@ -58,6 +58,9 @@ postgresql_pgdg_repo_arch: >-
     (postgresql_architecture in ['aarch64', 'arm64'])
     | ternary('aarch64', 'x86_64')
   }}
+# Majors whose repository PGDG no longer serves; disabled on the host.
+postgresql_pgdg_retired_majors: [12, 13, 14]
+postgresql_pgdg_repo_file: /etc/yum.repos.d/pgdg-redhat-all.repo
 # "latest" also refreshes an old repo package that does not know a new major;
 # a pending major upgrade always uses latest.
 postgresql_pgdg_repo_state: present

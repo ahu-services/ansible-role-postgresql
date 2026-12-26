@@ -1,3 +1,19 @@
+# PGDG takes the repository of a major away after its end of life, but the
+# repository package leaves it enabled on the host: every dnf call then fails.
+- name: PGDG repository file
+  ansible.builtin.stat:
+    path: "{{ postgresql_pgdg_repo_file }}"
+  register: postgresql__pgdg_repo_file
+
+- name: Disable PGDG repositories of retired majors
+  ansible.builtin.replace:
+    path: "{{ postgresql_pgdg_repo_file }}"
+    regexp: '^(\[pgdg{{ item }}\]\n(?:[^\[\n].*\n|\n)*?enabled *= *)1$'
+    replace: '\g<1>0'
+  loop: "{{ postgresql_pgdg_retired_majors }}"
+  when: postgresql__pgdg_repo_file.stat.exists
+  become: true
+
 - name: Install PostgreSQL Repositories
   ansible.builtin.dnf:
     name: "{{ postgresql_pgdg_repo_url }}"
