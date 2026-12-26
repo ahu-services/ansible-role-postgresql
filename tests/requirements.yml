@@ -1,0 +1,13 @@
+---
+# For Molecule's Docker driver, from GitHub: an outage of galaxy.ansible.com
+# must not fail the tests.
+collections:
+  - name: https://github.com/ansible-collections/community.docker.git
+    type: git
+    version: 3.13.10
+  - name: https://github.com/ansible-collections/community.library_inventory_filtering.git
+    type: git
+    version: 1.1.5
+  - name: https://github.com/ansible-collections/ansible.posix.git
+    type: git
+    version: 1.6.2
