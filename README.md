@@ -43,6 +43,7 @@ Versions
 - Major only: installs `postgresql17-server` and `-contrib` in the newest version the repository has when they are missing; later minor updates are left to the patch process.
 - Major.minor: pins the packages exactly (`postgresql17-server-17.12`). If a newer minor of that major is installed, the role stops instead of trying a downgrade; `postgresql_allow_downgrade: true` allows it.
 - `postgresql_package_release` is empty by default. PGDG builds carry the OS minor in the release (`1PGDG.rhel9.9`), so a fixed release breaks with the next OS minor update; set it only to pin a build.
+- `postgresql_pgdg_retired_majors` (default 12, 13, 14): majors whose repository PGDG has removed. The role disables their entries in `postgresql_pgdg_repo_file`, otherwise every dnf call on the host fails. Installed packages stay; new packages of these majors are no longer available.
 - A change to `pg_hba.conf` reloads PostgreSQL, `listen_addresses` and `shared_preload_libraries` restart it.
 
 Major upgrade

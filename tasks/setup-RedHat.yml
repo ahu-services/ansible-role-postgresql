@@ -1,8 +1,27 @@
+# PGDG takes the repository of a major away after its end of life. A host that
+# still has it enabled fails at every dnf call.
 - name: Install PostgreSQL Repositories
   ansible.builtin.dnf:
     name: "{{ postgresql_pgdg_repo_url }}"
     state: "{{ 'latest' if postgresql__upgrade_from | default('') | length > 0 else postgresql_pgdg_repo_state }}"
     disable_gpg_check: true
+    disablerepo: "{{ postgresql_pgdg_retired_majors | map('regex_replace', '^', 'pgdg') | list }}"
+  become: true
+
+# After the repository package, whose current version no longer has these
+# repositories: rpm does not replace a repo file that was changed before.
+- name: PGDG repository file
+  ansible.builtin.stat:
+    path: "{{ postgresql_pgdg_repo_file }}"
+  register: postgresql__pgdg_repo_file
+
+- name: Disable PGDG repositories of retired majors
+  ansible.builtin.replace:
+    path: "{{ postgresql_pgdg_repo_file }}"
+    regexp: '^(\[pgdg{{ item }}\]\n(?:[^\[\n].*\n|\n)*?enabled *= *)1$'
+    replace: '\g<1>0'
+  loop: "{{ postgresql_pgdg_retired_majors }}"
+  when: postgresql__pgdg_repo_file.stat.exists
   become: true
 
 - name: Import PGDG repository GPG keys
@@ -22,5 +41,7 @@
 - name: Install PostgreSQL Server
   ansible.builtin.dnf:
     name: "{{ postgresql_packages }}"
+    # in check mode they are still enabled
+    disablerepo: "{{ postgresql_pgdg_retired_majors | map('regex_replace', '^', 'pgdg') | list }}"
   become: true
   register: postgresql__packages_install
