@@ -80,6 +80,11 @@ In check mode the role reports the planned upgrade and skips the rest of the rol
 Only clusters in the PGDG layout are detected; the application using the database decides whether the new major is supported (check its release notes first).
 
 
+Passwords in the output
+-----------------------
+
+The tasks for `postgresql_users` and `postgresql_databases` run with `no_log`, because Ansible prints every item of a loop with its password. To look into an error, set `postgresql_no_log: false` for one run and do not share the output.
+
 Dependencies
 ------------
 
